@@ -103,45 +103,56 @@ contract CurveBaseAprOracleRing {
         return (uint256(capacity) - 1) * minInterval;
     }
 
-    // Capacity needed to guarantee lookback with given interval: ceil(lookback/interval)+1
-    function capacityNeeded(uint256 lookback, uint256 interval) public pure returns (uint256) {
-        require(interval > 0, "interval=0");
-        return (lookback + interval - 1) / interval + 1;
-    }
-
-    // Recommendation helper for off-chain tooling targeting new interval & lookback under cap limit
-    function recommendedCapacity(uint256 lookback, uint256 interval, uint256 capLimit) external pure returns (uint256 needed, bool fits) {
-        needed = capacityNeeded(lookback, interval);
-        fits = needed <= capLimit;
-    }
-
     function transferOwnership(address n) external onlyOwner { require(n!=address(0), "0 owner"); emit OwnerTransferred(owner,n); owner = n; }
 
-    // --- Snapshot ---
     function snapshot() external returns (uint256 newVp) {
-        newVp = ICurvePoolLikeRing(pool).get_virtual_price();
-        require(newVp > 0, "vp=0");
-        uint256 ts = block.timestamp;
-        if (count > 0) {
-            Observation storage latestObs = observations[_latestIndex()];
+            newVp = ICurvePoolLikeRing(pool).get_virtual_price();
+            require(newVp != 0, "vp=0");
+
+            uint256 ts = block.timestamp;
+            uint16 _count = count;
+
+            // Fast path: first observation
+            if (_count == 0) {
+                _write(ts, newVp);
+                return newVp;
+            }
+
+            // Load latest once
+            uint16 latestIdx = _latestIndex();
+            Observation storage latestObs = observations[latestIdx];
+
+            // Block duplication guard
             require(ts > latestObs.timestamp, "same block");
-            if (ts - latestObs.timestamp < minInterval) return newVp; // silent skip
+
+            // Minimum spacing (silent skip)
+            if (ts - latestObs.timestamp < minInterval) return newVp;
+
+            // Tolerated decrease check
             if (newVp < latestObs.vp) {
                 uint256 dec = uint256(latestObs.vp) - newVp;
+                // bps = dec / latest * 10_000
                 uint256 bps = dec * 10_000 / uint256(latestObs.vp);
                 require(bps <= tolerateDecreaseBps, "vp drop");
             }
+
+            _write(ts, newVp);
+            return newVp;
         }
+
+    // Internal single write routine
+    function _write(uint256 ts, uint256 vp) internal {
         uint16 writeIndex = nextIndex;
         if (count < capacity) {
-            // expand array
-            observations.push(Observation({timestamp: uint32(ts), vp: uint224(newVp)}));
+            observations.push(Observation({timestamp: uint32(ts), vp: uint224(vp)}));
             count += 1;
         } else {
-            observations[writeIndex] = Observation({timestamp: uint32(ts), vp: uint224(newVp)});
+            observations[writeIndex] = Observation({timestamp: uint32(ts), vp: uint224(vp)});
         }
-        unchecked { nextIndex = (nextIndex + 1 == capacity) ? 0 : nextIndex + 1; }
-        emit Snapshot(writeIndex, ts, newVp);
+        unchecked {
+            nextIndex = (writeIndex + 1 == capacity) ? 0 : writeIndex + 1;
+        }
+        emit Snapshot(writeIndex, ts, vp);
     }
 
     // --- Internal helper: fetch observation by relative index from newest ---
@@ -161,37 +172,37 @@ contract CurveBaseAprOracleRing {
     function consult(uint256 secondsAgo) public view returns (uint256 vp) {
         require(secondsAgo <= maxLookback, ">maxLookback");
         require(count > 0, "no obs");
-    // Prevent underflow when secondsAgo exceeds current timestamp
-    require(secondsAgo <= block.timestamp, "too old");
-        uint256 targetTs = block.timestamp - secondsAgo;
-    Observation memory newestObs = observations[_latestIndex()];
-    if (targetTs >= newestObs.timestamp) return uint256(newestObs.vp);
-    Observation memory oldestObs = observations[_oldestIndex()];
-    require(targetTs >= oldestObs.timestamp, "too old");
-        // Backward linear scan through circular buffer
-    Observation memory afterObs = newestObs;
-        uint16 traversed;
-        uint16 idx = _latestIndex();
-        while (traversed < count) {
-            Observation memory obs = observations[idx];
-            if (obs.timestamp == targetTs) return uint256(obs.vp);
-            if (obs.timestamp < targetTs) {
-                uint256 dt = afterObs.timestamp - obs.timestamp;
-                if (dt == 0) return uint256(obs.vp);
-                uint256 dtTarget = targetTs - obs.timestamp;
-                uint256 dvp = uint256(afterObs.vp) - uint256(obs.vp);
-                return uint256(obs.vp) + (dvp * dtTarget) / dt;
+        // Prevent underflow when secondsAgo exceeds current timestamp
+        require(secondsAgo <= block.timestamp, "too old");
+            uint256 targetTs = block.timestamp - secondsAgo;
+        Observation memory newestObs = observations[_latestIndex()];
+        if (targetTs >= newestObs.timestamp) return uint256(newestObs.vp);
+        Observation memory oldestObs = observations[_oldestIndex()];
+        require(targetTs >= oldestObs.timestamp, "too old");
+            // Backward linear scan through circular buffer
+        Observation memory afterObs = newestObs;
+            uint16 traversed;
+            uint16 idx = _latestIndex();
+            while (traversed < count) {
+                Observation memory obs = observations[idx];
+                if (obs.timestamp == targetTs) return uint256(obs.vp);
+                if (obs.timestamp < targetTs) {
+                    uint256 dt = afterObs.timestamp - obs.timestamp;
+                    if (dt == 0) return uint256(obs.vp);
+                    uint256 dtTarget = targetTs - obs.timestamp;
+                    uint256 dvp = uint256(afterObs.vp) - uint256(obs.vp);
+                    return uint256(obs.vp) + (dvp * dtTarget) / dt;
+                }
+                afterObs = obs;
+                // move backwards
+                if (idx == 0) {
+                    idx = capacity - 1;
+                } else {
+                    unchecked { idx -= 1; }
+                }
+                traversed++;
             }
-            afterObs = obs;
-            // move backwards
-            if (idx == 0) {
-                idx = capacity - 1;
-            } else {
-                unchecked { idx -= 1; }
-            }
-            traversed++;
-        }
-    return uint256(oldestObs.vp); // fallback (shouldn't reach)
+        return uint256(oldestObs.vp); // fallback (shouldn't reach)
     }
 
     // APR for a single window ending now (secondsAgo=window to now)
@@ -231,15 +242,15 @@ contract CurveBaseAprOracleRing {
 
     // Latest observation helper
     function latest() external view returns (uint256 ts, uint256 vp) {
-    if (count == 0) return (0,0);
-    Observation memory o = observations[_latestIndex()];
-    return (o.timestamp, uint256(o.vp));
+        if (count == 0) return (0,0);
+        Observation memory o = observations[_latestIndex()];
+        return (o.timestamp, uint256(o.vp));
     }
 
     // Oldest retained observation helper
     function oldest() external view returns (uint256 ts, uint256 vp) {
-    if (count == 0) return (0,0);
-    Observation memory o = observations[_oldestIndex()];
-    return (o.timestamp, uint256(o.vp));
+        if (count == 0) return (0,0);
+        Observation memory o = observations[_oldestIndex()];
+        return (o.timestamp, uint256(o.vp));
     }
 }

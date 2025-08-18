@@ -2,7 +2,7 @@
 pragma solidity ^0.8.19;
 
 import "forge-std/Script.sol";
-import {CurveBaseAprOracleRing} from "contracts/CurveBaseAprOracleRing.sol";
+import {CurveBaseAprOracleRing} from "contracts/CurveBaseAprOracleRingV2.sol";
 
 /*
 Deploy using a Foundry keystore account (imported via `cast wallet import deployer`).
