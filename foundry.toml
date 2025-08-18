@@ -5,3 +5,7 @@ libs = ['lib']
 ffi = false
 optimizer = true
 optimizer_runs = 200
+
+[etherscan]
+# Use env var (rotate if you committed a key). Structure requires a table with key field.
+base = { key = "${BASESCAN_API_KEY}" }

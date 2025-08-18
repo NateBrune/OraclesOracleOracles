@@ -51,10 +51,13 @@ contract CurveBaseAprOracleRing {
     address public owner;
 
     // Fixed-size circular buffer
-    Observation[] public observations; // length == capacity after construction
+    Observation[] public observations; // grows until capacity, then overwritten circularly
     uint16 public immutable capacity;  // maximum retained observations
     uint16 public count;               // number of valid observations (<= capacity)
     uint16 public nextIndex;           // slot to write next (0..capacity-1)
+
+    // Errors
+    error SpanInsufficient();
 
     // Parameters
     uint256 public minInterval = 1800;        // min seconds between stored snapshots
@@ -75,8 +78,8 @@ contract CurveBaseAprOracleRing {
         owner = msg.sender;
         capacity = _capacity;
         maxLookback = _maxLookback;
-        observations = new Observation[](_capacity); // pre-allocate storage slots
-        // All timestamps zero until written; count starts 0
+        // Enforce span guarantee at deployment using default minInterval (can only tighten by increasing minInterval or capacity via new deploy)
+        if (_maxLookback > maxTheoreticalSpan()) revert SpanInsufficient();
         emit Params(minInterval, maxLookback, tolerateDecreaseBps, capacity);
     }
 
@@ -85,10 +88,31 @@ contract CurveBaseAprOracleRing {
         require(_minInterval >= 60 && _minInterval <= 2 days, "bad interval");
         require(_maxLookback >= 1 hours && _maxLookback <= 730 days, "bad lookback");
         require(_tolerateDecreaseBps <= 10_000, "bps high");
+        // Check span using the new minInterval BEFORE committing
+        if (_maxLookback > (uint256(capacity) - 1) * _minInterval) revert SpanInsufficient();
         minInterval = _minInterval;
         maxLookback = _maxLookback;
         tolerateDecreaseBps = _tolerateDecreaseBps; // e.g. 5 -> 0.05%
         emit Params(minInterval, maxLookback, tolerateDecreaseBps, capacity);
+    }
+
+    // --- Span helper views ---
+    // Maximum historical seconds guaranteed if snapshots are taken at minInterval cadence.
+    function maxTheoreticalSpan() public view returns (uint256) {
+        if (capacity <= 1) return 0;
+        return (uint256(capacity) - 1) * minInterval;
+    }
+
+    // Capacity needed to guarantee lookback with given interval: ceil(lookback/interval)+1
+    function capacityNeeded(uint256 lookback, uint256 interval) public pure returns (uint256) {
+        require(interval > 0, "interval=0");
+        return (lookback + interval - 1) / interval + 1;
+    }
+
+    // Recommendation helper for off-chain tooling targeting new interval & lookback under cap limit
+    function recommendedCapacity(uint256 lookback, uint256 interval, uint256 capLimit) external pure returns (uint256 needed, bool fits) {
+        needed = capacityNeeded(lookback, interval);
+        fits = needed <= capLimit;
     }
 
     function transferOwnership(address n) external onlyOwner { require(n!=address(0), "0 owner"); emit OwnerTransferred(owner,n); owner = n; }
@@ -99,24 +123,25 @@ contract CurveBaseAprOracleRing {
         require(newVp > 0, "vp=0");
         uint256 ts = block.timestamp;
         if (count > 0) {
-            Observation storage latest = observations[_latestIndex()];
-            require(ts > latest.timestamp, "same block");
-            if (ts - latest.timestamp < minInterval) return newVp; // silent skip
-            if (newVp < latest.vp) {
-                uint256 dec = uint256(latest.vp) - newVp;
-                uint256 bps = dec * 10_000 / uint256(latest.vp);
+            Observation storage latestObs = observations[_latestIndex()];
+            require(ts > latestObs.timestamp, "same block");
+            if (ts - latestObs.timestamp < minInterval) return newVp; // silent skip
+            if (newVp < latestObs.vp) {
+                uint256 dec = uint256(latestObs.vp) - newVp;
+                uint256 bps = dec * 10_000 / uint256(latestObs.vp);
                 require(bps <= tolerateDecreaseBps, "vp drop");
             }
         }
-        // write at nextIndex
-        observations[nextIndex] = Observation({timestamp: uint32(ts), vp: uint224(newVp)});
-        uint16 writtenIndex = nextIndex;
+        uint16 writeIndex = nextIndex;
         if (count < capacity) {
+            // expand array
+            observations.push(Observation({timestamp: uint32(ts), vp: uint224(newVp)}));
             count += 1;
+        } else {
+            observations[writeIndex] = Observation({timestamp: uint32(ts), vp: uint224(newVp)});
         }
-        // advance pointer
         unchecked { nextIndex = (nextIndex + 1 == capacity) ? 0 : nextIndex + 1; }
-        emit Snapshot(writtenIndex, ts, newVp);
+        emit Snapshot(writeIndex, ts, newVp);
     }
 
     // --- Internal helper: fetch observation by relative index from newest ---
@@ -136,13 +161,15 @@ contract CurveBaseAprOracleRing {
     function consult(uint256 secondsAgo) public view returns (uint256 vp) {
         require(secondsAgo <= maxLookback, ">maxLookback");
         require(count > 0, "no obs");
+    // Prevent underflow when secondsAgo exceeds current timestamp
+    require(secondsAgo <= block.timestamp, "too old");
         uint256 targetTs = block.timestamp - secondsAgo;
-        Observation memory newest = observations[_latestIndex()];
-        if (targetTs >= newest.timestamp) return uint256(newest.vp);
-        Observation memory oldest = observations[_oldestIndex()];
-        require(targetTs >= oldest.timestamp, "too old");
+    Observation memory newestObs = observations[_latestIndex()];
+    if (targetTs >= newestObs.timestamp) return uint256(newestObs.vp);
+    Observation memory oldestObs = observations[_oldestIndex()];
+    require(targetTs >= oldestObs.timestamp, "too old");
         // Backward linear scan through circular buffer
-        Observation memory afterObs = newest;
+    Observation memory afterObs = newestObs;
         uint16 traversed;
         uint16 idx = _latestIndex();
         while (traversed < count) {
@@ -157,10 +184,14 @@ contract CurveBaseAprOracleRing {
             }
             afterObs = obs;
             // move backwards
-            if (idx == 0) idx = capacity - 1; else unchecked { idx -= 1; }
+            if (idx == 0) {
+                idx = capacity - 1;
+            } else {
+                unchecked { idx -= 1; }
+            }
             traversed++;
         }
-        return uint256(oldest.vp); // fallback (shouldn't reach)
+    return uint256(oldestObs.vp); // fallback (shouldn't reach)
     }
 
     // APR for a single window ending now (secondsAgo=window to now)
