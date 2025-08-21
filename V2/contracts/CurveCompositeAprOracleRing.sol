@@ -15,6 +15,10 @@ interface ICurvePoolLike { function get_virtual_price() external view returns (u
 ///      aggregated across configured value indices using linear weight blending. Fee APR is derived by removing intrinsic
 ///      growth from total virtual price growth. aprForWindow / aprBetween return FEE-ONLY (net of intrinsic) APR.
 ///      Additional helper views expose raw (total) and intrinsic APR components.
+
+// THIS FILE IS BUGGED, PLEASE USE V2. WEIGHTS SHOULD NOT BE FIXED at DEPLOY TIME
+
+
 contract CurveCompositeAprOracleRing is IAprOracle {
     using RingBufferIndex for RingBufferIndex.Data;
 
